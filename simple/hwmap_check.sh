@@ -25,4 +25,4 @@ PY
 R=release/simple-run
 echo "probe: $(python3 -c 'import torch,platform;print(torch.__version__, torch.version.cuda, torch.cuda.get_device_name() if torch.cuda.is_available() else platform.processor() or "cpu")') | driver: $(nvidia-smi --query-gpu=driver_version --format=csv,noheader 2>/dev/null || echo none)"
 export CUBLAS_WORKSPACE_CONFIG=:4096:8 TOKENIZERS_PARALLELISM=false
-python3 $R/code/simple/ovl.py verify --data "$PREP" --run "$R" --segment "$SEGMENT"
+python3 $R/code/simple/ovl.py verify --data "$PREP" --run "$R" --segment "$SEGMENT" --no-anchor

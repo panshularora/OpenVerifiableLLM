@@ -58,7 +58,10 @@ PY
     fi
   done
   if tail -n 1 "$MIRROR/chain.jsonl" | grep -q '"kind": "final"' && [ "$(wc -l < "$WORK/segments.txt")" -ge $((n - 1)) ]; then
-    echo "all $((n - 1)) segments checked: $(grep -c " MATCH$" "$WORK/segments.txt") MATCH, $(grep -c " MISMATCH$" "$WORK/segments.txt") MISMATCH"
+    mat=$(grep -c " MATCH$" "$WORK/segments.txt" || true)
+    mis=$(grep -c " MISMATCH$" "$WORK/segments.txt" || true)
+    echo "all $((n - 1)) segments checked: $mat MATCH, $mis MISMATCH"
+    [ "$mis" -eq 0 ] || exit 1
     break
   fi
   sleep 120

@@ -47,6 +47,20 @@ class StampMainTests(unittest.TestCase):
         self.assertNotEqual(code, 0)
         self.assertIn("line 2 is not valid JSON", err)
 
+    def test_broken_chain_link_and_granted_der_edge_cases(self):
+        sys.path.insert(0, str(ROOT / "simple"))
+        import stamp
+        e0 = {"index": 0, "kind": "initial", "previous": None}
+        e1 = {"index": 1, "kind": "progress", "previous": "f" * 64}
+        (self.run / "chain.jsonl").write_text(json.dumps(e0) + "\n" + json.dumps(e1) + "\n")
+        code, _, err = self._run_stamp(["--check"])
+        self.assertNotEqual(code, 0)
+        self.assertIn("chain link broken at entry 1", err)
+
+        self.assertFalse(stamp.granted(b""))
+        self.assertFalse(stamp.granted(b"\xff\x00\x30\x03\x02\x01\x00"))
+        self.assertTrue(stamp.granted(b"\x30\x07\x30\x81\x03\x02\x01\x00"))
+
 
 if __name__ == "__main__":
     unittest.main()

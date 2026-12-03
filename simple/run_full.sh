@@ -25,7 +25,7 @@ nvidia-smi --query-gpu=name,memory.total,driver_version --format=csv,noheader | 
 
 # 3. Full training: one Wikipedia pass, then the conversation epochs. Resumes automatically.
 #    Every boundary checkpoint is kept; each one starts an independently checkable segment.
-[ -f "$RUN/conversation-model.pt" ] || python simple/ovl.py train --data "$PREP" --out "$RUN" 2>&1 | tee -a "$WORK/train.log"
+tail -n 1 "$RUN/chain.jsonl" 2>/dev/null | grep -q '"kind": "final"' || python simple/ovl.py train --data "$PREP" --out "$RUN" 2>&1 | tee -a "$WORK/train.log"
 
 # 4. Quick checks on this pod: seeded init, final weights, every conversation segment
 #    (minutes) and one random Wikipedia segment. Others verify more segments in parallel

@@ -19,8 +19,9 @@ fetch $(for f in $PREP_FILES; do echo "prepared/$PREP_ID/$f"; done) "$RUN_PATH/c
 check_prep "$WORK/hf/prepared/$PREP_ID"
 RUN=$WORK/hf/$RUN_PATH
 if [ -n "${SEGMENTS:-}" ]; then PICK=$SEGMENTS; else
-  PICK=$(python -c "import json,secrets,sys; n=sum(1 for _ in open(sys.argv[1]))-1; k=min(int(sys.argv[2]),n); s=list(range(n)); print(*sorted(s.pop(secrets.randbelow(len(s))) for _ in range(k)))" "$RUN/chain.jsonl" "${K:-1}")
+  PICK=$(python -c "import json,secrets,sys; n=sum(1 for _ in open(sys.argv[1]))-1; r=int(sys.argv[2]); assert r>=1, 'K must be >= 1'; k=min(r,n); s=list(range(n)); print(*sorted(s.pop(secrets.randbelow(len(s))) for _ in range(k)))" "$RUN/chain.jsonl" "${K:-1}")
 fi
+[ -n "${PICK// /}" ] || { echo "no segments selected" >&2; exit 1; }
 # Only the checkpoints at the start of the chosen segments are needed.
 fetch $(for k in $PICK; do printf "%s/ckpt-%05d.pt " "$RUN_PATH" "$k"; done)
 # verify checks the anchor's two timestamps with openssl against the system CA certificates.
