@@ -71,16 +71,20 @@ def main():
     from tokenizers import Tokenizer
     tokenizer = Tokenizer.from_file(str(Path(a.data) / "tokenizer" / "tokenizer.json"))
     fork_chain = ovl.read_chain(a.fork)
-    entry = next(e for e in fork_chain if e["kind"] == "fork")
-    removed = {s for s, _ in entry["control"]["exclude"]["wikipedia"]}
+    entry = next((e for e in fork_chain if e.get("kind") == "fork"), None)
+    base_entry = next((e for e in fork_chain if e.get("kind") == "base"), None)
+    if entry is None or base_entry is None:
+        sys.exit("fork chain must contain both 'fork' and 'base' entries")
+    excl = entry.get("control", {}).get("exclude", {}).get("wikipedia", [])
+    removed = {s for s, n in excl if type(s) is int and type(n) is int and n > 0}
     lo = entry["control"]["cursor"]
-    hi = next(e for e in fork_chain if e["kind"] == "base")["control"]["cursor"]
+    hi = base_entry["control"]["cursor"]
     tok, mask = stream_arrays(Path(a.data) / "wikipedia")
     gone, pool = [], []
     with (Path(a.data) / "wikipedia" / "documents.jsonl").open("rb") as f:
         for line in f:
             d = json.loads(line)
-            if d["target_start"] in removed:
+            if d.get("targets", 0) > 0 and d["target_start"] in removed:
                 gone.append(d)
             elif lo <= d["target_start"] and d["target_start"] + d["targets"] <= hi and 3000 <= d["targets"] <= 15000:
                 pool.append(d)
@@ -105,7 +109,7 @@ def main():
     ob, fb = (torch.load(models[n], map_location="cpu", weights_only=True) for n in ("original_base", "fork_base"))
     diff = sum(float((ob[k].float() - fb[k].float()).norm() ** 2) for k in ob) ** 0.5
     norm = sum(float(ob[k].float().norm() ** 2) for k in ob) ** 0.5
-    result["base_weight_relative_distance"] = round(diff / norm, 6)
+    result["base_weight_relative_distance"] = round(diff / norm, 6) if norm else None
     for name in ("original_base", "fork_base"):
         result[name]["removed_minus_control"] = [round(x - result[name]["control_loss_mean"], 4) for x in result[name]["removed_loss"]]
     print(json.dumps(result, indent=1, ensure_ascii=False))

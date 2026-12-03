@@ -64,40 +64,52 @@ def verify_data_commitment(data_dir, chain_entry_0):
             f"stream.json hash {stream_hash} differs from chain genesis {expected}",
         )
 
-    # Verify documents.jsonl matches the hash listed in stream.json
+    # Verify every file listed in stream.json (requiring documents.jsonl)
     try:
-        stream_meta = json.loads(stream_bytes.decode("utf-8"))
-        doc_files = [
-            f
-            for f in stream_meta.get("files", [])
-            if f.get("path") == "documents.jsonl" or f.get("name") == "documents.jsonl"
-        ]
-        if not doc_files:
+        stream_meta = json.loads(sb := stream_bytes.decode("utf-8"))
+        del sb
+        files_list = stream_meta.get("files", [])
+        if not isinstance(files_list, list):
+            return False, "invalid files table in stream.json"
+        checked_docs = False
+        for entry in files_list:
+            rel = entry.get("path") or entry.get("name")
+            fp = Path(data_dir) / "wikipedia" / str(rel)
+            if not fp.is_file():
+                return False, f"stream file {rel} missing from disk"
+            h = hashlib.sha256()
+            with fp.open("rb") as f:
+                while chunk := f.read(65536):
+                    h.update(chunk)
+            if h.hexdigest() != entry.get("sha256"):
+                return False, f"{rel} hash {h.hexdigest()} differs from stream.json {entry.get('sha256')}"
+            if rel == "documents.jsonl":
+                checked_docs = True
+        if not checked_docs:
             return False, "documents.jsonl not listed in stream.json files table"
-        expected_doc_hash = doc_files[0]["sha256"]
-
-        # Chunked stream hashing to avoid loading large documents.jsonl into memory
-        doc_file_path = Path(data_dir) / "wikipedia" / "documents.jsonl"
-        h = hashlib.sha256()
-        with doc_file_path.open("rb") as f:
-            while chunk := f.read(65536):
-                h.update(chunk)
-        actual_doc_hash = h.hexdigest()
-
-        if actual_doc_hash != expected_doc_hash:
-            return (
-                False,
-                f"documents.jsonl hash {actual_doc_hash} differs from stream.json {expected_doc_hash}",
-            )
     except Exception as e:
         return False, f"failed checking stream.json file table: {e}"
 
     return True, stream_hash
 
 
+def _is_excluded_in(ctl, target_start, target_end):
+    if not isinstance(ctl, dict):
+        return False, None
+    excl = ctl.get("exclude")
+    rs = excl.get("wikipedia", []) if isinstance(excl, dict) else []
+    for ex_start, ex_len in rs if isinstance(rs, list) else ():
+        if type(ex_start) is int and type(ex_len) is int and ex_len > 0:
+            if ex_start <= target_start and (ex_start + ex_len) >= target_end:
+                return True, [ex_start, ex_start + ex_len]
+    return False, None
+
+
 def build_membership_proof(doc, chain, data_bound, data_hash):
-    target_start = doc["target_start"]
-    target_count = doc["targets"]
+    target_start = doc.get("target_start")
+    target_count = doc.get("targets")
+    if type(target_start) is not int or type(target_count) is not int or target_count < 0:
+        sys.exit(f"invalid document target range: {doc.get('identity')}")
     target_end = target_start + target_count
 
     # documents.jsonl identity format: [source_sha256, page_id, revision_id]
@@ -106,55 +118,52 @@ def build_membership_proof(doc, chain, data_bound, data_hash):
     page_id = str(ident[1]) if len(ident) > 1 else None
     revision_id = str(ident[2]) if len(ident) > 2 else None
 
-    # Find the Wikipedia phase boundaries
     segments = []
     is_excluded = False
+    excl_from = None
     exclusion_detail = None
 
-    # Scan every entry for exclusions (including if the fork entry is the last entry)
-    for k, entry in enumerate(chain):
-        exclude_ranges = (
-            entry.get("control", {}).get("exclude", {}).get("wikipedia", [])
-        )
-        for ex_start, ex_len in exclude_ranges:
-            if (
-                not is_excluded
-                and ex_start <= target_start
-                and (ex_start + ex_len) >= target_end
-            ):
+    if target_count > 0:
+        for k, entry in enumerate(chain):
+            hit, erange = _is_excluded_in(entry.get("control"), target_start, target_end)
+            if hit:
                 is_excluded = True
+                excl_from = k
                 exclusion_detail = {
                     "at_boundary": k,
-                    "excluded_range": [ex_start, ex_start + ex_len],
+                    "excluded_range": erange,
                     "fork_entry_state": entry.get("state"),
                 }
+                break
 
     for k in range(len(chain) - 1):
         c_k = chain[k].get("control", {})
         c_next = chain[k + 1].get("control", {})
-
         if c_k.get("phase") != "wikipedia":
             continue
-
         cur_start = c_k.get("cursor", 0)
         cur_end = c_next.get("cursor", cur_start)
-
-        # Check interval overlap
         overlap_start = max(target_start, cur_start)
         overlap_end = min(target_end, cur_end)
         if overlap_start < overlap_end:
-            segments.append(
-                {
-                    "segment": k,
-                    "boundary_start": k,
-                    "boundary_end": k + 1,
-                    "cursor_interval": [cur_start, cur_end],
-                    "article_overlap_targets": [overlap_start, overlap_end],
-                    "boundary_start_state": chain[k].get("state"),
-                    "boundary_end_state": chain[k + 1].get("state"),
-                    "verify_cmd": f"python simple/ovl.py verify --data PREP --run RUN --segment {k}",
-                }
+            kept = is_excluded and excl_from is not None and (
+                k < excl_from or (_is_excluded_in(c_k, target_start, target_end)[0] and _is_excluded_in(c_next, target_start, target_end)[0])
             )
+            if not kept:
+                is_excluded = False
+                exclusion_detail = None
+                segments.append(
+                    {
+                        "segment": k,
+                        "boundary_start": k,
+                        "boundary_end": k + 1,
+                        "cursor_interval": [cur_start, cur_end],
+                        "article_overlap_targets": [overlap_start, overlap_end],
+                        "boundary_start_state": chain[k].get("state"),
+                        "boundary_end_state": chain[k + 1].get("state"),
+                        "verify_cmd": f"python simple/ovl.py verify --data PREP --run RUN --segment {k}",
+                    }
+                )
 
     status = "excluded" if is_excluded else ("trained" if segments else "unreached")
 
@@ -203,15 +212,14 @@ def main():
     a = p.parse_args()
 
     chain = read_chain(a.run)
+    bound, data_hash = verify_data_commitment(a.data, chain[0])
+    if not bound:
+        sys.exit(f"data commitment check failed: {data_hash}")
     doc = find_article(a.data, a.article)
     if not doc:
         sys.exit(
             f"Article page ID '{a.article}' not found in {Path(a.data) / 'wikipedia' / 'documents.jsonl'}"
         )
-
-    bound, data_hash = verify_data_commitment(a.data, chain[0])
-    if not bound:
-        sys.exit(f"data commitment check failed: {data_hash}")
     proof = build_membership_proof(doc, chain, bound, data_hash)
 
     print(json.dumps(proof, indent=2, ensure_ascii=False))

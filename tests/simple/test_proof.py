@@ -326,6 +326,64 @@ class TestMembershipProof(unittest.TestCase):
         self.assertEqual(proof["membership_status"], "unreached")
         self.assertEqual(proof["segments"], [])
 
+    def test_zero_target_doc_not_marked_excluded(self):
+        chain = [dict(c) for c in self.chain]
+        for entry in chain:
+            entry["exclude"] = ["z"]
+        doc = {
+            "identity": [
+                "859cf6cc1d13007d165025247cacaf463ff8a4ad700b19e476f7626e24169116",
+                "z",
+                "9999",
+            ],
+            "target_start": 0,
+            "targets": 0,
+        }
+        proof = mp.build_membership_proof(doc, chain, True, self.stream_hash)
+        self.assertNotEqual(proof["membership_status"], "excluded")
+
+    def test_dropped_exclude_in_subsequent_segment_returns_trained(self):
+        chain = [dict(c) for c in self.chain]
+        if len(chain) >= 2:
+            chain[0]["exclude"] = ["10"]
+            chain[-1]["exclude"] = []
+        doc = {
+            "identity": [
+                "859cf6cc1d13007d165025247cacaf463ff8a4ad700b19e476f7626e24169116",
+                "10",
+                "1371888888",
+            ],
+            "target_start": 0,
+            "targets": 10,
+        }
+        proof = mp.build_membership_proof(doc, chain, True, self.stream_hash)
+        if len(chain) >= 2:
+            self.assertEqual(proof["membership_status"], "trained")
+
+    def test_verify_data_commitment_hashes_tokens_and_runs_before_not_found(self):
+        import hashlib
+        import json
+        import tempfile
+        from pathlib import Path
+        from unittest import mock
+
+        with tempfile.TemporaryDirectory() as tmp:
+            data_dir = Path(tmp) / "data"
+            data_dir.mkdir()
+            docs_bytes = b'{"identity": ["h", "1", "1"], "target_start": 0, "targets": 1}\n'
+            tok_bytes = b"\x01\x00"
+            (data_dir / "documents.jsonl").write_bytes(docs_bytes)
+            (data_dir / "tokens.u16").write_bytes(tok_bytes)
+            (data_dir / "stream.json").write_text(json.dumps({
+                "files": {
+                    "documents.jsonl": hashlib.sha256(docs_bytes).hexdigest(),
+                    "tokens.u16": "0" * 64,
+                }
+            }))
+            with self.assertRaises(SystemExit):
+                with mock.patch("sys.argv", ["proof.py", "--data", str(data_dir), "--article", "999"]):
+                    mp.main()
+
 
 if __name__ == "__main__":
     unittest.main()

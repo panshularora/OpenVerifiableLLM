@@ -98,3 +98,22 @@ def test_valid_count_keeps_seeded_sampling_and_produces_evaluation(evaluation, m
     assert result["base_weight_relative_distance"] == 0
     expected = loo.random.Random(1234).sample(["1", "2"], count)
     assert calls == (["0"] + expected) * 2
+
+
+def test_zero_target_doc_sharing_target_start_is_skipped(evaluation, monkeypatch, capsys):
+    prep, fork, original, args = evaluation
+    docs_path = prep / "wikipedia/documents.jsonl"
+    existing = docs_path.read_text()
+    docs_path.write_text(existing + json.dumps({"identity": ["wikipedia", "z"], "tokens": 0,
+                                                "offset": 0, "targets": 0, "target_start": 0}) + "\n")
+    recipe = {**loo.ovl.RECIPE, "context": 64,
+              "model": {"vocab_size": 16, "embed_dim": 8, "num_heads": 2, "num_layers": 1,
+                        "max_seq_len": 64, "dropout": 0, "attn_impl": "manual"}}
+    monkeypatch.setattr(loo.ovl, "RECIPE", recipe)
+    model = loo.ovl.TinyGPT(**recipe["model"])
+    for run in (original, fork):
+        torch.save(model.state_dict(), run / "base-model.pt")
+    monkeypatch.setattr(sys, "argv", args + ["--controls", "1"])
+    loo.main()
+    result = json.loads(capsys.readouterr().out)
+    assert result["removed_documents"] == [["wikipedia", "0"]]
