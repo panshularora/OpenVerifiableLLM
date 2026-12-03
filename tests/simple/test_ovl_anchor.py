@@ -234,5 +234,34 @@ class AnchorTimestamps(unittest.TestCase):
         self.assertIn("WARNING: --no-timestamps", out.getvalue())
 
 
+class AnchorHardeningTests(unittest.TestCase):
+    def test_no_anchor_skips_existing_anchor_and_bool_or_final_model_rejected(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            run = Path(tmp)
+            chain = fake_chain(2)
+            weights = {"w": torch.arange(4.0)}
+            chain[-1]["model"] = ovl.model_digest(weights)
+            (run / "chain.jsonl").write_text("".join(json.dumps(e) + "\n" for e in chain))
+            torch.save(weights, run / "final-model.pt")
+            # Even when corrupt anchor.json exists, --no-anchor must ignore it
+            (run / "anchor.json").write_text("{corrupt")
+            a = args(run, no_anchor=True)
+            a.weights = str(run / "final-model.pt")
+            out = io.StringIO()
+            with contextlib.redirect_stdout(out):
+                ovl.cmd_verify(a)
+            self.assertIn("WARNING: --no-anchor", out.getvalue())
+
+            # Bool chain_entries or mismatched final_model rejected
+            (run / "anchor.json").write_text(json.dumps({"chain_entries": True, "chain_head_sha256": link(chain[-1])}))
+            with self.assertRaisesRegex(SystemExit, "not an anchor file"):
+                ovl.cmd_verify(args(run))
+            (run / "anchor.json").write_text(json.dumps({
+                "chain_entries": 2, "chain_head_sha256": link(chain[-1]), "final_model": "0" * 64
+            }))
+            with self.assertRaisesRegex(SystemExit, "final_model"):
+                ovl.cmd_verify(args(run))
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -449,6 +449,26 @@ class ForkBoundaryTests(unittest.TestCase):
             ovl.cmd_fork(self.args(0))
         self.assertFalse(Path(self.args(0).out).exists())
 
+    def test_fork_copies_pre_fork_checkpoints_and_rejects_dup_plus_missing(self):
+        a1 = self.args(1)
+        ovl.cmd_fork(a1)
+        self.assertTrue((Path(a1.out) / "ckpt-00000.pt").is_file())
+        # Duplicate page 42 must not satisfy a missing second page
+        doc_path = self.data / "wikipedia" / "documents.jsonl"
+        doc_path.write_text(doc_path.read_text() * 2)
+        bad = argparse.Namespace(run=str(self.run), out=str(self.root / "fork-dup"), at=1,
+                                 data=str(self.data), exclude_page=["42", "999"])
+        with self.assertRaisesRegex(SystemExit, "not every requested page"):
+            ovl.cmd_fork(bad)
+        self.assertFalse(Path(bad.out).exists())
+
+    def test_check_recipe_and_data_rejects_missing_recipe_or_data(self):
+        with self.assertRaisesRegex(SystemExit, "RECIPE"):
+            ovl.check_recipe_and_data(self.chain, self.data)
+        self.chain[0]["recipe"] = hashlib.sha256(json.dumps(ovl.RECIPE, sort_keys=True).encode()).hexdigest()
+        with self.assertRaisesRegex(SystemExit, "missing data stream hashes"):
+            ovl.check_recipe_and_data(self.chain, self.data)
+
 
 if __name__ == "__main__":
     unittest.main()

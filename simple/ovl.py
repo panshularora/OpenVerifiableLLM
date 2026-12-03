@@ -33,6 +33,7 @@ import math
 from pathlib import Path
 import queue
 import secrets
+import shutil
 import sys
 import tempfile
 import threading
@@ -371,9 +372,10 @@ def run_phases(data, model, opt, on_boundary, start=None):
             ctl = {**ctl, "phase": phase, "epoch": epoch, "phase_step": 0, "cursor": 0, "pos": [0, 0]}
             if on_boundary("transition", ctl, opt) == STOP:
                 return ctl
-        total, t0, loss = targets(data, phase), time.time(), None
+        total, t0, loss, ran = targets(data, phase), time.time(), None, False
         ranges = excluded(ctl)
         for b, after in prefetch(data, phase, ctl["pos"], frozenset(s for s, _ in ranges)):
+            ran = True
             loss, cursor, bh = step(model, opt, b, ctl)
             ctl = {**ctl, "global_step": ctl["global_step"] + 1, "phase_step": ctl["phase_step"] + 1,
                    "cursor": cursor, "pos": after,
@@ -392,6 +394,9 @@ def run_phases(data, model, opt, on_boundary, start=None):
                     return ctl
         if next_target(ctl["cursor"], ranges) != total:
             raise SystemExit(f"{phase}: covered {ctl['cursor']} of {total} targets")
+        if not ran and phase == "wikipedia" and ctl.get("exclude"):
+            if on_boundary("base", ctl, opt) == STOP:
+                return ctl
     return ctl
 
 
@@ -417,16 +422,29 @@ def read_chain(run):
 def check_recipe_and_data(chain, data):
     """Stop unless this ovl.py's RECIPE and the prepared data are the ones entry 0 recorded."""
     recipe = hashlib.sha256(json.dumps(RECIPE, sort_keys=True).encode()).hexdigest()
-    if chain[0].get("recipe") not in (None, recipe):
-        sys.exit("this ovl.py's RECIPE differs from the one the chain was trained with; use ovl.py from the release's tag")
-    if chain[0]["data"] != {p: hashlib.sha256((Path(data) / p / "stream.json").read_bytes()).hexdigest()
-                            for p in ("wikipedia", "conversation")}:
+    if chain[0].get("recipe") != recipe:
+        sys.exit("this ovl.py's RECIPE differs from or is missing in chain[0]; use matching ovl.py from the release")
+    got_data = chain[0].get("data")
+    if not isinstance(got_data, dict):
+        sys.exit("chain[0] is missing data stream hashes")
+    try:
+        expected = {p: hashlib.sha256((Path(data) / p / "stream.json").read_bytes()).hexdigest()
+                    for p in ("wikipedia", "conversation")}
+    except OSError as e:
+        sys.exit(f"missing prepared stream file: {e}")
+    if got_data != expected:
         sys.exit("prepared data differs from the data the chain trained on (the stream.json hashes in entry 0)")
 
 
 def load_checkpoint(run, entry, model):
     """Load boundary checkpoint `entry` and prove it is the state the chain committed to."""
-    ck = torch.load(Path(run) / f"ckpt-{entry['index']:05d}.pt", map_location=DEV, weights_only=True)
+    ckpt = Path(run) / f"ckpt-{entry['index']:05d}.pt"
+    if not ckpt.is_file():
+        sys.exit(f"checkpoint {ckpt} not found")
+    try:
+        ck = torch.load(ckpt, map_location=DEV, weights_only=True)
+    except Exception as e:
+        sys.exit(f"checkpoint {ckpt} is unreadable: {e}")
     if ck["control"] != entry["control"]:
         sys.exit(f"checkpoint {entry['index']} control differs from the chain")
     if model_digest(ck["model"]) != entry["model"]:
@@ -510,21 +528,37 @@ def cmd_fork(a):
         sys.exit(f"checkpoint {src / f'ckpt-{k:05d}.pt'} not found")
     if not (src / "recipe.json").is_file():
         sys.exit(f"recipe {src / 'recipe.json'} not found")
-    pages, ranges, docs = set(a.exclude_page), [], []
+    pages, found, ranges, docs = set(a.exclude_page), set(), [], []
     with (Path(a.data) / "wikipedia" / "documents.jsonl").open("rb") as f:
         for line in f:
             d = json.loads(line)
-            if str(d["identity"][1]) in pages:
+            pid = str(d["identity"][1])
+            if pid in pages:
                 if d["target_start"] < start["cursor"]:
-                    sys.exit(f"page {d['identity'][1]} was already trained before boundary {k}")
+                    sys.exit(f"page {pid} was already trained before boundary {k}")
                 ranges.append([d["target_start"], d["targets"]])
                 docs.append(d["identity"])
-    if len(docs) != len(pages):
+                found.add(pid)
+    if found != pages:
         sys.exit("not every requested page is in the Wikipedia stream")
-    out.mkdir(parents=True, exist_ok=False)
+    try:
+        ck = torch.load(src / f"ckpt-{k:05d}.pt", map_location="cpu", weights_only=True)
+    except Exception as e:
+        sys.exit(f"checkpoint {src / f'ckpt-{k:05d}.pt'} is unreadable: {e}")
+    try:
+        out.mkdir(parents=True, exist_ok=False)
+    except FileExistsError:
+        sys.exit(f"output directory {out} already exists")
     (out / "recipe.json").write_bytes((src / "recipe.json").read_bytes())
     lines = (src / "chain.jsonl").read_text(encoding="utf-8").splitlines()[:k + 1]
-    ck = torch.load(src / f"ckpt-{k:05d}.pt", map_location="cpu", weights_only=True)
+    for j in range(k):
+        prev_ckpt = src / f"ckpt-{j:05d}.pt"
+        if prev_ckpt.is_file():
+            dst_ckpt = out / prev_ckpt.name
+            try:
+                os.link(prev_ckpt, dst_ckpt)
+            except OSError:
+                shutil.copy2(prev_ckpt, dst_ckpt)
     torch.save(ck, out / f"ckpt-{k:05d}.pt")
     ctl = {**start, "exclude": {"wikipedia": sorted(ranges)}}
     torch.save({**ck, "control": ctl}, out / f"ckpt-{k + 1:05d}.pt")
@@ -543,11 +577,29 @@ def verify_segment(data, run, chain, k):
     want = chain[k + 1]
     if want["kind"] == "fork":  # same state; the control only adds the recorded exclusion
         model, _ = fresh()
+        if (Path(run) / f"ckpt-{k:05d}.pt").is_file():
+            load_checkpoint(run, chain[k], model)
+        else:
+            print(f"segment {k}->{k + 1} (fork): MISMATCH (missing ckpt-{k:05d}.pt)", flush=True)
+            return False
         load_checkpoint(run, want, model)
         added = {key: v for key, v in want["control"].items() if key != "exclude"}
+        fk = want.get("fork")
+        fk_docs = fk.get("documents") if isinstance(fk, dict) else None
+        ranges = excluded(want["control"])
+        docs_ok = isinstance(fk, dict) and fk.get("from_entry") == k and isinstance(fk_docs, list) and bool(fk_docs)
+        if docs_ok and data is not None and (Path(data) / "wikipedia" / "documents.jsonl").is_file():
+            want_ids = {tuple(d) for d in fk_docs if isinstance(d, list)}
+            matched = []
+            with (Path(data) / "wikipedia" / "documents.jsonl").open("rb") as f:
+                for line in f:
+                    d = json.loads(line)
+                    if tuple(d.get("identity", ())) in want_ids:
+                        matched.append((d["target_start"], d["targets"]))
+            docs_ok = len(matched) == len(want_ids) and sorted(matched) == ranges
         ok = (want["state"] == chain[k]["state"] and want["model"] == chain[k]["model"] and
               added == chain[k]["control"] and "exclude" not in chain[k]["control"] and
-              all(s >= chain[k]["control"]["cursor"] for s, _ in excluded(want["control"])))
+              docs_ok and all(s >= chain[k]["control"]["cursor"] for s, _ in ranges))
         print(f"segment {k}->{k + 1} (fork): {'MATCH' if ok else 'MISMATCH'}", flush=True)
         return ok
     model, _ = fresh()
@@ -625,17 +677,21 @@ def cmd_verify(a):
     chain = read_chain(run)
     anchor = Path(a.anchor) if a.anchor else run / "anchor.json"
     checks = []
-    if anchor.exists():
-        data = anchor.read_bytes()
+    if anchor.exists() and not a.no_anchor:
         try:
+            data = anchor.read_bytes()
             want = json.loads(data)
-        except ValueError:
+        except (OSError, ValueError):
             want = None
-        if not isinstance(want, dict) or not {"chain_entries", "chain_head_sha256"} <= want.keys():
-            sys.exit(f"{anchor} is not an anchor file: it needs chain_entries and chain_head_sha256")
+        if not isinstance(want, dict) or not {"chain_entries", "chain_head_sha256"} <= want.keys() \
+                or type(want["chain_entries"]) is not int or type(want["chain_head_sha256"]) is not str:
+            sys.exit(f"{anchor} is not an anchor file: it needs int chain_entries and str chain_head_sha256")
         head = hashlib.sha256(json.dumps(chain[-1], sort_keys=True).encode()).hexdigest()
         if (len(chain), head) != (want["chain_entries"], want["chain_head_sha256"]):
             sys.exit(f"chain head differs from {anchor}: {len(chain)} entries, head {head}")
+        for af, cf in (("final_model", "model"), ("final_state", "state")):
+            if af in want and want[af] != chain[-1].get(cf):
+                sys.exit(f"anchor {af} differs from chain[-1].{cf}")
         print(f"anchor {anchor}: chain head MATCH ({len(chain)} entries)", flush=True)
         if a.no_timestamps:
             print("WARNING: --no-timestamps: the anchor itself is not checked against its timestamps", flush=True)
