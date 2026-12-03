@@ -29,19 +29,38 @@ def main():
     p.add_argument("--out", required=True)
     a = p.parse_args()
     source = Path(a.run) / f"{a.model}-model.pt"
+    out = Path(a.out)
     if not source.is_file():
         sys.exit(f"source checkpoint {source} not found")
-    if source.resolve() == Path(a.out).resolve():
+    if out.resolve().parent == Path(a.run).resolve() and out.suffix != ".safetensors":
+        p.error("--out must not overwrite a run artifact file")
+    if source.resolve() == out.resolve():
         p.error("--out must not overwrite the source checkpoint")
     try:
         sd = torch.load(source, map_location="cpu", weights_only=True)
     except Exception as exc:
         sys.exit(f"source checkpoint {source} is invalid: {exc}")
+    if not isinstance(sd, dict) or not sd or not all(torch.is_tensor(v) for v in sd.values()):
+        sys.exit(f"source checkpoint {source} is not a non-empty tensor state dict")
+    if any(not torch.isfinite(v).all() for v in sd.values() if v.is_floating_point()):
+        sys.exit(f"source checkpoint {source} contains non-finite weights")
+    if "transformer.wte.weight" in sd and "lm_head.weight" in sd and not torch.equal(sd["transformer.wte.weight"], sd["lm_head.weight"]):
+        sys.exit(f"source checkpoint {source} has untied lm_head.weight != transformer.wte.weight")
+    recipe_path = Path(a.run) / "recipe.json"
+    if recipe_path.is_file():
+        from model import TinyGPT
+        cfg = json.loads(recipe_path.read_text(encoding="utf-8"))["model"]
+        exp = TinyGPT(**cfg).state_dict()
+        if {k: tuple(v.shape) for k, v in sd.items()} != {k: tuple(v.shape) for k, v in exp.items()}:
+            sys.exit(f"source checkpoint {source} shapes differ from {recipe_path}")
     digest = ovl.model_digest(sd)
-    save_file({k: v.detach().clone().contiguous() for k, v in sd.items()}, a.out,
-              metadata={"ovl": json.dumps({"source": source.name, "model_digest": digest,
-                                           "source_sha256": hashlib.sha256(source.read_bytes()).hexdigest()},
-                                          sort_keys=True)})
+    try:
+        save_file({k: v.detach().clone().contiguous() for k, v in sd.items()}, a.out,
+                  metadata={"ovl": json.dumps({"source": source.name, "model_digest": digest,
+                                               "source_sha256": hashlib.sha256(source.read_bytes()).hexdigest()},
+                                              sort_keys=True)})
+    except Exception as exc:
+        sys.exit(f"failed to write {a.out}: {exc}")
     if ovl.model_digest(load_file(a.out)) != digest:
         sys.exit(f"{a.out}: the weights differ from {source}")
     print(f"{a.out}: model digest {digest}")

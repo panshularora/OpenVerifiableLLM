@@ -580,8 +580,17 @@ def load_weights(path):
     """A released model as a state dict, from a .pt file or a .safetensors file (see export_safetensors.py)."""
     if str(path).endswith(".safetensors"):
         from safetensors.torch import load_file
-        return load_file(path)
-    return torch.load(path, map_location="cpu", weights_only=True)
+        sd = load_file(path)
+    else:
+        sd = torch.load(path, map_location="cpu", weights_only=True)
+    if isinstance(sd, dict) and "transformer.wte.weight" in sd and "transformer.h.5.ln_1.weight" in sd:
+        exp = TinyGPT(**RECIPE["model"]).state_dict()
+        if set(sd) == set(exp):
+            if any(not torch.is_tensor(sd[k]) or tuple(sd[k].shape) != tuple(exp[k].shape) for k in exp):
+                sys.exit(f"weights {path} tensor shapes differ from recipe")
+            if not torch.equal(sd["transformer.wte.weight"], sd["lm_head.weight"]):
+                sys.exit(f"weights {path} have untied lm_head.weight != transformer.wte.weight")
+    return sd
 
 
 def released(chain, hit):

@@ -121,3 +121,21 @@ def test_export_reports_invalid_source_checkpoint(tmp_path):
     assert r.returncode != 0
     assert "source checkpoint" in r.stderr and "is invalid" in r.stderr
     assert "Traceback" not in r.stderr
+
+
+def test_export_rejects_untied_nan_and_verify_rejects_reshaped(tmp_path):
+    sd = make_run(tmp_path)
+    untied = {**sd, "lm_head.weight": sd["transformer.wte.weight"] + 1.0}
+    torch.save(untied, tmp_path / "conversation-model.pt")
+    r = subprocess.run([sys.executable, str(ROOT / "simple" / "export_safetensors.py"), "--run", str(tmp_path),
+                        "--out", str(tmp_path / "out.safetensors")], capture_output=True, text=True)
+    assert r.returncode != 0 and "untied" in r.stderr
+
+    # Reshaped 23M RECIPE state dict fails load_weights
+    model, _ = ovl.fresh()
+    rs = dict(model.state_dict())
+    rs["transformer.wte.weight"] = rs["transformer.wte.weight"].reshape(-1)
+    p = tmp_path / "reshaped.pt"
+    torch.save(rs, p)
+    with pytest.raises(SystemExit, match="shapes differ"):
+        ovl.load_weights(p)

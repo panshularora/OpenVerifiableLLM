@@ -16,10 +16,15 @@ import argparse
 import hashlib
 import json
 from pathlib import Path
+import sys
 
-import gguf
 import numpy as np
 import torch
+
+try:
+    import gguf
+except ModuleNotFoundError:
+    gguf = None
 
 CONTROLS = ["<|pad|>", "<|bos|>", "<|eos|>", "<|user|>", "<|assistant|>"]  # ids 0-4, see data.py
 # Single and multi-turn chat in the training format: <|user|> text <|eos|> <|assistant|> text <|eos|> ...
@@ -49,15 +54,33 @@ def main():
     p.add_argument("--model", default="conversation", choices=["conversation", "base"])
     p.add_argument("--out", required=True)
     a = p.parse_args()
+    if gguf is None:
+        sys.exit("gguf is required for GGUF export (pip install gguf)")
 
     run = Path(a.run)
-    cfg = json.loads((run / "recipe.json").read_text(encoding="utf-8"))["model"]
-    weights = run / f"{a.model}-model.pt"
-    sd = torch.load(weights, map_location="cpu", weights_only=True)
-    tok = json.loads(Path(a.tokenizer).read_text(encoding="utf-8"))["model"]
+    recipe_path, weights, tok_path = run / "recipe.json", run / f"{a.model}-model.pt", Path(a.tokenizer)
+    for req in (recipe_path, weights, tok_path):
+        if not req.is_file():
+            sys.exit(f"missing required input {req}")
+    if Path(a.out).resolve() == weights.resolve() or (Path(a.out).resolve().parent == run.resolve() and Path(a.out).suffix != ".gguf"):
+        p.error("--out must not overwrite a run artifact file")
+    try:
+        cfg = json.loads(recipe_path.read_text(encoding="utf-8"))["model"]
+        sd = torch.load(weights, map_location="cpu", weights_only=True)
+        tok = json.loads(tok_path.read_text(encoding="utf-8"))["model"]
+    except Exception as exc:
+        sys.exit(f"invalid export input: {exc}")
+    if not isinstance(sd, dict) or not sd or not all(torch.is_tensor(v) for v in sd.values()):
+        sys.exit(f"{weights} is not a valid tensor state dict")
+    if "transformer.wte.weight" in sd and "lm_head.weight" in sd and not torch.equal(sd["transformer.wte.weight"], sd["lm_head.weight"]):
+        sys.exit(f"{weights} has untied lm_head.weight != transformer.wte.weight")
+    if any(not torch.isfinite(v).all() for v in sd.values() if v.is_floating_point()):
+        sys.exit(f"{weights} contains non-finite weights")
     vocab = sorted(tok["vocab"].items(), key=lambda kv: kv[1])
-    assert [i for _, i in vocab] == list(range(len(vocab))), "tokenizer ids must be contiguous"
-    assert len(CONTROLS) + len(vocab) == cfg["vocab_size"], "vocabulary size differs from the recipe"
+    if [i for _, i in vocab] != list(range(len(vocab))):
+        sys.exit("tokenizer ids must be contiguous")
+    if len(CONTROLS) + len(vocab) != cfg["vocab_size"]:
+        sys.exit("vocabulary size differs from the recipe")
     merges = [m if isinstance(m, str) else " ".join(m) for m in tok["merges"]]
 
     w = gguf.GGUFWriter(a.out, "gpt2")

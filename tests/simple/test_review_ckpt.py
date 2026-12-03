@@ -99,6 +99,41 @@ class CheckpointReviewTests(unittest.TestCase):
         self.assertEqual((code, result["result"]), (1, "FAIL"))
         self.assertIn("control differs from chain", result["problems"])
 
+    def test_duplicate_zip_data_pkl_bool_nondict_and_reshaped_fail(self):
+        import zipfile
+        # Duplicate ZIP data.pkl must fail cleanly
+        p = self.run / "ckpt-00000.pt"
+        torch.save(self.ck, p)
+        with zipfile.ZipFile(p, "r") as zr:
+            pkl_name = next(n for n in zr.namelist() if n.endswith("/data.pkl"))
+            pkl_bytes = zr.read(pkl_name)
+        with zipfile.ZipFile(p, "a") as za:
+            za.writestr(pkl_name, pkl_bytes)
+        write_chain(self.run, [self.entry])
+        code, out = run_main(self.run)
+        res = json.loads(out)
+        self.assertEqual((code, res["result"]), (1, "FAIL"))
+        self.assertIn("duplicate zip members", res["problems"])
+
+        # Bool values in CONTROL fail
+        ck_bool = {**self.ck, "control": {**self.ctl, "epoch": False}}
+        code_b, res_b = self.review(ck=ck_bool)
+        self.assertEqual((code_b, res_b["result"]), (1, "FAIL"))
+
+        # Non-dict checkpoint returns FAIL JSON instead of AttributeError
+        torch.save(["control", "model", "opt"], p)
+        code_n, out_n = run_main(self.run)
+        self.assertEqual((code_n, json.loads(out_n)["result"]), (1, "FAIL"))
+
+        # Reshaped weight tensor in base-model.pt fails review_model
+        p.unlink()
+        sd_flat = dict(self.ck["model"])
+        sd_flat["transformer.wte.weight"] = sd_flat["transformer.wte.weight"].reshape(-1)
+        torch.save(sd_flat, self.run / "base-model.pt")
+        write_chain(self.run, [{**self.entry, "kind": "base"}])
+        code_r, out_r = run_main(self.run)
+        self.assertEqual((code_r, json.loads(out_r)["result"]), (1, "FAIL"))
+
 
 if __name__ == "__main__":
     unittest.main()
